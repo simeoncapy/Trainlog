@@ -1920,15 +1920,20 @@ def new_tag(username):
     return redirect(url_for("tag_list", username=username))
 
 
-def tag_reply(username, message=None, category="success", **data):
-    """What a tag action answers: the tag page, with `message` (a lang key) flashed on it,
-    or for the mobile app (fromApp=true) the same outcome as JSON, a 400 when it failed."""
+def action_reply(page, username, message=None, category="success", **data):
+    """What an action of the website's `page` answers: the page, with `message` (a lang key)
+    flashed on it, or for the mobile app (fromApp=true) the same outcome as JSON, a 400 when
+    it failed."""
     if request.args.get("fromApp") == "true":
-        failed = category == "danger"
+        failed = category in ("danger", "warning")
         return jsonify(success=not failed, message=message, **data), 400 if failed else 200
     if message:
         flash(lang[session["userinfo"]["lang"]][message], category)
-    return redirect(url_for("tag_list", username=username))
+    return redirect(url_for(page, username=username))
+
+
+def tag_reply(username, message=None, category="success", **data):
+    return action_reply("tag_list", username, message, category, **data)
 
 
 def refuse_tag():
@@ -14030,6 +14035,7 @@ def _friend_rows(user_id):
 @app.route("/u/<username>/friends")
 @login_required
 def friends(username):
+    """The friends page; for the mobile app (fromApp=true), what it shows as JSON."""
     user_id = User.query.filter_by(username=username).first().uid
     current_friends, incoming_requests, outgoing_requests = _friend_rows(user_id)
 
@@ -14067,6 +14073,11 @@ def friends(username):
             friend["trips"] = row["trips"] if row else 0
             friend["km"] = int((row["length"] if row else 0) / 1000)
             friend["traveling"] = bool(row and row["traveling"])
+
+    if request.args.get("fromApp") == "true":
+        return jsonify(
+            friends=current_friends, incoming=incoming_requests, outgoing=outgoing_requests
+        )
 
     return render_template(
         "friends.html",
@@ -14195,20 +14206,18 @@ def cancelFriendship(username, friendId):
     ).all()
 
     if not friendships:
-        flash(lang[session["userinfo"]["lang"]]["friendNoFriendshipFound"], "danger")
-        return redirect(url_for("friends", username=username))
+        return action_reply("friends", username, "friendNoFriendshipFound", "danger")
 
     # If any friendships or requests exist, delete them all
     for friendship in friendships:
         authDb.session.delete(friendship)
     authDb.session.commit()
 
-    if len(friendships) > 1:
-        flash(lang[session["userinfo"]["lang"]]["friendFriendshipCanceled"], "success")
-    else:
-        flash(lang[session["userinfo"]["lang"]]["friendRequestCanceled"], "success")
-
-    return redirect(url_for("friends", username=username))
+    return action_reply(
+        "friends",
+        username,
+        "friendFriendshipCanceled" if len(friendships) > 1 else "friendRequestCanceled",
+    )
 
 
 @app.route("/u/<username>/acceptFriendship/<int:friendId>", methods=["POST"])
@@ -14224,8 +14233,7 @@ def acceptFriendship(username, friendId):
     ).first()
 
     if not friendship:
-        flash(lang[session["userinfo"]["lang"]]["friendNoFriendshipFound"], "danger")
-        return redirect(url_for("friends", username=username))
+        return action_reply("friends", username, "friendNoFriendshipFound", "danger")
 
     # If a pending friendship request exists, accept it by setting the current date in the accepted column
     friendship.accepted = datetime.now(UTC)
@@ -14240,10 +14248,7 @@ def acceptFriendship(username, friendId):
 
     authDb.session.commit()
 
-    flash(
-        lang[session["userinfo"]["lang"]]["friendFriendshipAccepted"], "success"
-    )  # Ensure you have defined this message
-    return redirect(url_for("friends", username=username))
+    return action_reply("friends", username, "friendFriendshipAccepted")
 
 
 @app.route("/u/<username>/requestFriend/<friendId>", methods=["POST"])
@@ -14253,21 +14258,17 @@ def requestFriend(username, friendId):
     try:
         friendId = int(friendId)
     except ValueError:
-        flash(lang[session["userinfo"]["lang"]]["friendInvalidId"], "danger")
-        return redirect(url_for("friends", username=username))
+        return action_reply("friends", username, "friendInvalidId", "danger")
 
     if user.uid == friendId:
-        flash(lang[session["userinfo"]["lang"]]["friendRequestToSelf"], "warning")
-        return redirect(url_for("friends", username=username))
+        return action_reply("friends", username, "friendRequestToSelf", "warning")
 
     friend = User.query.filter_by(uid=friendId).first()
     if not friend:
-        flash(lang[session["userinfo"]["lang"]]["friendTargetNotExist"], "danger")
-        return redirect(url_for("friends", username=username))
+        return action_reply("friends", username, "friendTargetNotExist", "danger")
 
     if not friend.friend_search:
-        flash(lang[session["userinfo"]["lang"]]["friendNotAuthorized"], "danger")
-        return redirect(url_for("friends", username=username))
+        return action_reply("friends", username, "friendNotAuthorized", "danger")
 
     existing_request = Friendship.query.filter(
         ((Friendship.user_id == user.uid) & (Friendship.friend_id == friendId))
@@ -14280,15 +14281,13 @@ def requestFriend(username, friendId):
             if existing_request.accepted
             else "friendRequestPending"
         )
-        flash(lang[session["userinfo"]["lang"]][message_key], "info")
-        return redirect(url_for("friends", username=username))
+        return action_reply("friends", username, message_key, "info")
 
     new_request = Friendship(user_id=user.uid, friend_id=friendId)
     authDb.session.add(new_request)
     authDb.session.commit()
 
-    flash(lang[session["userinfo"]["lang"]]["friendRequestSent"], "success")
-    return redirect(url_for("friends", username=username))
+    return action_reply("friends", username, "friendRequestSent")
 
 
 def getFriendsRequestsNumber():
