@@ -81,8 +81,10 @@ class Tags(unittest.TestCase):
     def test_update_and_delete(self):
         tag = make_tag(self.a, self.alice)
         change = {"name": "Summer", "colour": "#ffffff", "type": "collection"}
-        self.assertEqual(self.act(self.b, self.bob, f"update_tag/{tag}", **change).status_code, 401)
-        self.assertEqual(self.act(self.b, self.bob, f"delete_tag/{tag}").status_code, 401)
+        # Not a 401 in the app, which would take the session for expired
+        self.assertEqual(self.act(self.b, self.bob, f"update_tag/{tag}", **change).status_code, 403)
+        self.assertEqual(self.act(self.b, self.bob, f"delete_tag/{tag}").status_code, 403)
+        self.assertEqual(self.b.post(f"/u/{self.bob}/delete_tag/{tag}").status_code, 401)
         self.assertTrue(self.act(self.a, self.alice, f"update_tag/{tag}", **change).json["success"])
         self.assertEqual(tags_of(self.a, self.alice)["tags"][0]["name"], "Summer")
         self.assertTrue(self.act(self.a, self.alice, f"delete_tag/{tag}").json["success"])

@@ -1931,6 +1931,12 @@ def tag_reply(username, message=None, category="success", **data):
     return redirect(url_for("tag_list", username=username))
 
 
+def refuse_tag():
+    """The tag is not the user's to act on. The mobile app gets a 403: it takes a 401 for a
+    session that has expired."""
+    abort(403 if request.args.get("fromApp") == "true" else 401)
+
+
 @app.route("/u/<username>/submit_tag", methods=["POST"])
 @login_required
 def submit_tag(username):
@@ -2042,7 +2048,7 @@ def attach_tag(username):
 
     with pg_session() as pg:
         if get_tag_role(pg, tag_id, username) is None:
-            abort(401)
+            refuse_tag()
         # Owners and members alike may only attach their own trips
         owned = filter_owned_trip_ids(pg, trip_ids, username)
         if any(int(t) not in owned for t in trip_ids):
@@ -2072,7 +2078,7 @@ def detach_tag(username):
     with pg_session() as pg:
         role = get_tag_role(pg, tag_id, username)
         if role is None:
-            abort(401)
+            refuse_tag()
         if role != "owner":
             # Members may only detach their own trips; the owner may curate any
             owned = filter_owned_trip_ids(pg, trip_ids, username)
@@ -2109,7 +2115,7 @@ def invite_to_tag(username, tag_id):
 
     with pg_session() as pg:
         if get_tag_role(pg, tag_id, username) != "owner":
-            abort(401)
+            refuse_tag()
 
         owner_uid = User.query.filter_by(username=username).first().uid
         friend_usernames = {
@@ -2181,7 +2187,7 @@ def respond_to_tag_invite(username, tag_id):
 def leave_tag(username, tag_id):
     with pg_session() as pg:
         if get_tag_role(pg, tag_id, username) != "member":
-            abort(401)
+            refuse_tag()
         pg.execute(
             "DELETE FROM tag_members WHERE tag_id = :tag_id AND username = :username",
             {"tag_id": tag_id, "username": username},
@@ -2198,7 +2204,7 @@ def remove_tag_member(username, tag_id):
 
     with pg_session() as pg:
         if get_tag_role(pg, tag_id, username) != "owner":
-            abort(401)
+            refuse_tag()
         deleted = pg.execute(
             "DELETE FROM tag_members"
             " WHERE tag_id = :tag_id AND username = :username RETURNING status",
@@ -3061,7 +3067,7 @@ def delete_tag(username, tag_id):
             "SELECT username FROM tags WHERE uid = :uid", {"uid": tag_id}
         ).fetchone()
         if owner_row is None or owner_row["username"] != username:
-            abort(401)
+            refuse_tag()
         else:
             pg.execute("DELETE FROM tags WHERE uid = :uid", {"uid": tag_id})
             pg.execute(
@@ -3084,7 +3090,7 @@ def update_tag(username, tag_id):
             "SELECT username FROM tags WHERE uid = :uid", {"uid": tag_id}
         ).fetchone()
         if owner_row is None or owner_row["username"] != username:
-            abort(401)
+            refuse_tag()
         else:
             pg.execute(
                 "UPDATE tags SET name = :name, colour = :colour, type = :type WHERE uid = :uid",
