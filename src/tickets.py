@@ -291,6 +291,11 @@ def _trip_shares(ticket_id):
             " ORDER BY start_datetime NULLS LAST, trip_id",
             {"uid": ticket_id},
         ).fetchall()
+    return _shares(ticket, trips)
+
+
+def _shares(ticket, trips):
+    """_trip_shares, of a ticket and its trips in departure order."""
     if not trips:
         return {}
     if ticket["uses"] is None:
@@ -496,11 +501,80 @@ def trip_ticket_fields(ticket_ids, trip_id, user_currency):
     }
 
 
+def owned_ticket_ids(username, raw):
+    """Of the tickets given (as ticket_id_list takes them), those of the user, in their order."""
+    ids = ticket_id_list(raw)
+    if not ids:
+        return []
+    with pg_session() as pg:
+        mine = set(pg.execute(
+            "SELECT uid FROM tickets WHERE username = :username AND uid = ANY(:ids)",
+            {"username": username, "ids": ids},
+        ).scalars())
+    return [ticket_id for ticket_id in ids if ticket_id in mine]
+
+
+def _app_tickets(username, tickets, groups):
+    """The tickets page's data for the mobile app: the tickets, their groups, and each trip's
+    tickets, the main one first, with its share of their price in their currency."""
+    _logos(tickets)
+    by_uid = {t["uid"]: t for t in tickets}
+    with pg_session() as pg:
+        trips = pg.execute(
+            "SELECT trip_id, ticket_ids, start_datetime FROM trips"
+            " WHERE user_id = :user_id AND ticket_ids && CAST(:ids AS integer[])"
+            " ORDER BY start_datetime NULLS LAST, trip_id",
+            {"user_id": get_user_id(username), "ids": list(by_uid)},
+        ).fetchall()
+    by_ticket = defaultdict(list)
+    for trip in trips:
+        for ticket_id in trip["ticket_ids"]:
+            by_ticket[ticket_id].append(trip)
+    shares = {uid: _shares(ticket, by_ticket[uid]) for uid, ticket in by_uid.items()}
+    fields = (
+        "uid", "name", "price", "currency", "user_price", "purchasing_date", "valid_from",
+        "valid_until", "valid_on", "uses", "use_minutes", "used", "auto_renew", "active", "state",
+        "elapsed", "operator", "secondary_operators", "product", "logo", "active_countries",
+        "notes", "km", "per_trip",
+    )
+    group_fields = (
+        "name", "live", "spent", "trips", "km", "per_trip", "per_km", "countries",
+        "secondary_operators",
+    )
+    return {
+        "tickets": [
+            {**{f: t.get(f) for f in fields}, "trip_count": len(t["trip_ids"])} for t in tickets
+        ],
+        "groups": [
+            {
+                **{f: group[f] for f in group_fields},
+                "operators": [name for name, _ in group["operators"]],
+                "ticket_ids": [t["uid"] for t in group["tickets"]],
+                "mixed": group["edit"]["mixed"],
+                "mixed_names": group["mixed_names"],
+            }
+            for group in groups
+        ],
+        "trips": {
+            trip["trip_id"]: [
+                {"ticket_id": uid, "share": shares[uid][trip["trip_id"]]}
+                for uid in trip["ticket_ids"] if uid in by_uid
+            ]
+            for trip in trips
+        },
+        "user_currency": _user_currency(),
+        "min_renew_days": MIN_RENEW_DAYS,
+    }
+
+
 @tickets_blueprint.route("/u/<username>/ticket_list")
 @login_required
 def ticket_list(username):
+    """The tickets page; for the mobile app (fromApp=true), what it shows as JSON."""
     tickets = _tickets(username)
     groups = _groups(tickets)
+    if request.args.get("fromApp") == "true":
+        return jsonify(_app_tickets(username, tickets, groups))
     # Each year with the groups of its own tickets: a pass used over several years is in each,
     # with what it was that year.
     by_year = defaultdict(list)
@@ -748,14 +822,14 @@ def toggle_ticket_active(username, ticket_id):
     return jsonify(success=True)
 
 
-@tickets_blueprint.route("/u/<username>/attachSelected")
+@tickets_blueprint.route("/u/<username>/attachSelected", methods=["GET", "POST"])
 @login_required
 def attachSelected(username):
     """The tickets given (ticket_ids, or a single ticket_id) added to the trips', or with
     ?replace, in place of them: none detaching them all."""
-    trip_ids = request.args.get("trips")
-    ticket_ids = ticket_id_list(request.args.get("ticket_ids", request.args.get("ticket_id")))
-    replace = "replace" in request.args
+    trip_ids = request.values.get("trips")
+    ticket_ids = ticket_id_list(request.values.get("ticket_ids", request.values.get("ticket_id")))
+    replace = "replace" in request.values
     if not trip_ids or not (ticket_ids or replace):
         abort(400)
     success, error = attach_ticket_to_trips(username, ticket_ids, trip_ids.split(","), replace)

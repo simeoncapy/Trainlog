@@ -198,7 +198,7 @@ from src.api.finance import finance_blueprint
 from src.api.bmc import bmc_blueprint, reconcile_pending_events
 from src.api.discord_oauth import discord_oauth_blueprint
 from src.manual_stations import manual_stations_blueprint
-from src.tickets import tickets_blueprint, trip_ticket_fields
+from src.tickets import owned_ticket_ids, tickets_blueprint, trip_ticket_fields
 from src.discord_webhooks import (
     discord_webhooks_blueprint,
     enabled_webhooks,
@@ -215,6 +215,7 @@ from src.api.stats import (
 )
 from src.api.ai import ai_blueprint
 from src.api.mcp import blueprint as mcp_blueprint
+from src.api.mcp_form import check_tag_ids, check_ticket_ids
 from src.api.trainset import public_trainset_info, trainset_blueprint
 from src.airframes import variant_of as airframe_variant_of
 from src.api.dashboard import dashboard_blueprint
@@ -315,6 +316,7 @@ from src.trips.freehand_transform import (
 )
 from src.trips.merge_trip import merged_stop_fields
 from src.trips.split_trip import get_split_data, split_trip
+from src.trips.trip import ticket_id_list
 from src.sql.plans import (
     insert_plan_query,
     get_plan_query,
@@ -1046,7 +1048,9 @@ def saveTripToDb(username, newTrip, newPath, trip_type="train", altitude=None, t
     if "notes" not in newTrip.keys():
         newTrip["notes"] = ""
     # The form's ticket_ids, or the single ticket_id older callers send.
-    newTrip["ticket_ids"] = newTrip.get("ticket_ids", newTrip.get("ticket_id"))
+    newTrip["ticket_ids"] = owned_ticket_ids(
+        username, newTrip.get("ticket_ids", newTrip.get("ticket_id"))
+    )
 
     if trip_type in ("air", "helicopter"):
         countries = {}
@@ -1916,6 +1920,17 @@ def new_tag(username):
     return redirect(url_for("tag_list", username=username))
 
 
+def tag_reply(username, message=None, category="success", **data):
+    """What a tag action answers: the tag page, with `message` (a lang key) flashed on it,
+    or for the mobile app (fromApp=true) the same outcome as JSON, a 400 when it failed."""
+    if request.args.get("fromApp") == "true":
+        failed = category == "danger"
+        return jsonify(success=not failed, message=message, **data), 400 if failed else 200
+    if message:
+        flash(lang[session["userinfo"]["lang"]][message], category)
+    return redirect(url_for("tag_list", username=username))
+
+
 @app.route("/u/<username>/submit_tag", methods=["POST"])
 @login_required
 def submit_tag(username):
@@ -1926,9 +1941,9 @@ def submit_tag(username):
     tag_type = request.form["type"]
 
     with pg_session() as pg:
-        pg.execute(
+        tag_id = pg.execute(
             "INSERT INTO tags (username, name, colour, uuid, type)"
-            " VALUES (:username, :name, :colour, :uuid, :type)",
+            " VALUES (:username, :name, :colour, :uuid, :type) RETURNING uid",
             {
                 "username": username,
                 "name": tag_name,
@@ -1936,9 +1951,9 @@ def submit_tag(username):
                 "uuid": tag_uuid,
                 "type": tag_type,
             },
-        )
+        ).scalar()
 
-    return redirect(url_for("tag_list", username=username))
+    return tag_reply(username, uid=tag_id)
 
 
 @app.route("/u/<username>/quick_create_tag", methods=["POST"])
@@ -1992,6 +2007,18 @@ def get_tag_role(pg, tag_id, username):
         {"uid": tag_id, "username": username},
     ).fetchone()
     return "member" if member else None
+
+
+def set_trip_tags(trip_id, tag_ids):
+    """Puts exactly these tags on a trip. The caller has checked the trip and the tags."""
+    with pg_session() as pg:
+        pg.execute("DELETE FROM tags_associations WHERE trip_id = :trip_id", {"trip_id": trip_id})
+        for tag_id in tag_ids:
+            pg.execute(
+                "INSERT INTO tags_associations (tag_id, trip_id)"
+                " VALUES (:tag_id, :trip_id) ON CONFLICT DO NOTHING",
+                {"tag_id": tag_id, "trip_id": trip_id},
+            )
 
 
 def filter_owned_trip_ids(pg, trip_ids, username):
@@ -2079,7 +2106,6 @@ def detach_member_trips(pg, tag_id, member_username):
 @login_required
 def invite_to_tag(username, tag_id):
     invitees = [u.strip() for u in request.form.getlist("friend_username") if u.strip()]
-    userLang = lang[session["userinfo"]["lang"]]
 
     with pg_session() as pg:
         if get_tag_role(pg, tag_id, username) != "owner":
@@ -2094,8 +2120,7 @@ def invite_to_tag(username, tag_id):
             .all()
         }
         if not invitees or any(invitee not in friend_usernames for invitee in invitees):
-            flash(userLang["tagInviteNotFriend"], "danger")
-            return redirect(url_for("tag_list", username=username))
+            return tag_reply(username, "tagInviteNotFriend", "danger")
 
         existing = {
             row.username
@@ -2114,17 +2139,14 @@ def invite_to_tag(username, tag_id):
             )
 
     if to_invite:
-        flash(userLang["tagInviteSent"], "success")
-    else:
-        flash(userLang["tagInviteExists"], "info")
-    return redirect(url_for("tag_list", username=username))
+        return tag_reply(username, "tagInviteSent")
+    return tag_reply(username, "tagInviteExists", "info")
 
 
 @app.route("/u/<username>/tag/<int:tag_id>/respond", methods=["POST"])
 @login_required
 def respond_to_tag_invite(username, tag_id):
     action = request.form.get("action")
-    userLang = lang[session["userinfo"]["lang"]]
 
     with pg_session() as pg:
         pending = pg.execute(
@@ -2133,8 +2155,7 @@ def respond_to_tag_invite(username, tag_id):
             {"tag_id": tag_id, "username": username},
         ).fetchone()
         if pending is None:
-            flash(userLang["tagInviteNotFound"], "danger")
-            return redirect(url_for("tag_list", username=username))
+            return tag_reply(username, "tagInviteNotFound", "danger")
 
         if action == "accept":
             pg.execute(
@@ -2143,23 +2164,21 @@ def respond_to_tag_invite(username, tag_id):
                 " WHERE tag_id = :tag_id AND username = :username",
                 {"tag_id": tag_id, "username": username},
             )
-            flash(userLang["tagInviteAccepted"], "success")
+            message = "tagInviteAccepted"
         else:
             pg.execute(
                 "DELETE FROM tag_members"
                 " WHERE tag_id = :tag_id AND username = :username",
                 {"tag_id": tag_id, "username": username},
             )
-            flash(userLang["tagInviteDeclined"], "success")
+            message = "tagInviteDeclined"
 
-    return redirect(url_for("tag_list", username=username))
+    return tag_reply(username, message)
 
 
 @app.route("/u/<username>/tag/<int:tag_id>/leave", methods=["POST"])
 @login_required
 def leave_tag(username, tag_id):
-    userLang = lang[session["userinfo"]["lang"]]
-
     with pg_session() as pg:
         if get_tag_role(pg, tag_id, username) != "member":
             abort(401)
@@ -2169,15 +2188,13 @@ def leave_tag(username, tag_id):
         )
         detach_member_trips(pg, tag_id, username)
 
-    flash(userLang["tagLeft"], "success")
-    return redirect(url_for("tag_list", username=username))
+    return tag_reply(username, "tagLeft")
 
 
 @app.route("/u/<username>/tag/<int:tag_id>/remove_member", methods=["POST"])
 @login_required
 def remove_tag_member(username, tag_id):
     member = (request.form.get("member_username") or "").strip()
-    userLang = lang[session["userinfo"]["lang"]]
 
     with pg_session() as pg:
         if get_tag_role(pg, tag_id, username) != "owner":
@@ -2188,13 +2205,11 @@ def remove_tag_member(username, tag_id):
             {"tag_id": tag_id, "username": member},
         ).fetchone()
         if deleted is None:
-            flash(userLang["tagInviteNotFound"], "danger")
-            return redirect(url_for("tag_list", username=username))
+            return tag_reply(username, "tagInviteNotFound", "danger")
         if deleted["status"] == "accepted":
             detach_member_trips(pg, tag_id, member)
 
-    flash(userLang["tagMemberRemoved"], "success")
-    return redirect(url_for("tag_list", username=username))
+    return tag_reply(username, "tagMemberRemoved")
 
 
 @app.route("/u/<username>/handle_gpx_upload/<source>", methods=["POST"])
@@ -2897,6 +2912,7 @@ def convert_currency():
 @app.route("/u/<username>/tag_list")
 @login_required
 def tag_list(username):
+    """The tags page; for the mobile app (fromApp=true), what it shows as JSON."""
     with pg_session() as pg:
         rows = pg.execute(
             """
@@ -2914,6 +2930,7 @@ def tag_list(username):
                    ) AS is_shared,
                    MAX(uf.utc_filtered_end_datetime) AS latest_trip_end,
                    COUNT(DISTINCT ta.trip_id) AS trip_count,
+                   ARRAY_REMOVE(ARRAY_AGG(ta.trip_id), NULL) AS trip_ids,
                    SUM(
                        CASE
                            WHEN uf.utc_filtered_start_datetime IS NOT NULL
@@ -2990,13 +3007,43 @@ def tag_list(username):
         .order_by(User.username)
         .all()
     ]
+    suggested_colour = generate_distinct_color([row[0] for row in own_colours])
+
+    if request.args.get("fromApp") == "true":
+        return jsonify(
+            tags=[
+                {
+                    "uid": tag["uid"],
+                    "uuid": tag["uuid"],
+                    "name": tag["name"],
+                    "colour": tag["colour"],
+                    "type": tag["type"],
+                    "owner": tag["username"],
+                    "is_owner": tag["is_owner"],
+                    "is_shared": tag["is_shared"],
+                    "trip_ids": tag["trip_ids"],
+                    "trip_count": tag["trip_count"],
+                    "duration": float(tag["total_trip_duration"] or 0),
+                    "length": float(tag["total_trip_length"] or 0),
+                    "latest_trip_end": tag["latest_trip_end"] and tag["latest_trip_end"].isoformat(),
+                    "members": [
+                        {"username": m["username"], "status": m["status"]}
+                        for m in members_by_tag.get(tag["uid"], [])
+                    ],
+                }
+                for tag in tags
+            ],
+            invitations=pending_invites,
+            friends=friend_usernames,
+            suggested_colour=suggested_colour,
+        )
 
     return render_template(
         "tag_list.html",
         title=lang[session["userinfo"]["lang"]]["manage_tags"],
         tagsList=tags,
         share_defaults=share_view.owner_defaults([user]),
-        suggested_colour=generate_distinct_color([row[0] for row in own_colours]),
+        suggested_colour=suggested_colour,
         members_by_tag=members_by_tag,
         pending_invites=pending_invites,
         friend_usernames=friend_usernames,
@@ -3023,7 +3070,7 @@ def delete_tag(username, tag_id):
             pg.execute(
                 "DELETE FROM tag_members WHERE tag_id = :uid", {"uid": tag_id}
             )
-    return redirect(url_for("tag_list", username=username))
+    return tag_reply(username)
 
 
 @app.route("/u/<username>/update_tag/<tag_id>", methods=["POST"])
@@ -3043,7 +3090,7 @@ def update_tag(username, tag_id):
                 "UPDATE tags SET name = :name, colour = :colour, type = :type WHERE uid = :uid",
                 {"name": tag_name, "colour": tag_colour, "type": tag_type, "uid": tag_id},
             )
-    return redirect(url_for("tag_list", username=username))
+    return tag_reply(username)
 
 
 @app.route("/u/<username>/get_all_tags")
@@ -7560,6 +7607,9 @@ def patchTrip(username):
     UTC counterparts are derived here and ignored if sent. The trip type is not
     patchable, no more than it is through updateTrip.
 
+    `tag_ids`, though no column, is taken too: the tags the trip is to have, in place
+    of those it has. A tag or ticket that is not the user's refuses the whole patch.
+
     With `copy` true, the trip is left as it is and the patch is applied to a new
     copy of it instead, as the copy page saves one (see apply_trip_patch).
 
@@ -7584,10 +7634,23 @@ def patchTrip(username):
 
     # Aborts 404 if the trip is missing or is not the caller's.
     check_current_user_owns_trip(trip_id)
+    trip_owner = get_trip_pg(trip_id)["username"]
+    tag_ids = None
     try:
-        return jsonify(apply_trip_patch(trip_id, payload, copy=copy))
+        if "tag_ids" in payload:
+            tag_ids = check_tag_ids(trip_owner, payload.pop("tag_ids") or [])
+        if "ticket_ids" in payload:
+            payload["ticket_ids"] = check_ticket_ids(trip_owner, ticket_id_list(payload["ticket_ids"]))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    try:
+        result = apply_trip_patch(trip_id, payload, copy=copy)
     except ValueError as e:
         return jsonify({"error": f"Invalid date: {e}"}), 400
+    if tag_ids is not None:
+        set_trip_tags(result["trip_id"], tag_ids)
+        result["patched"] = sorted([*result["patched"], "tag_ids"])
+    return jsonify(result)
 
 
 def apply_trip_patch(trip_id, payload, copy=False):
@@ -7910,7 +7973,9 @@ def update_trip_values_from_form_data(trip_id, formData, update_created_ts=False
         purchasing_date=sanitize_param(formData.get("purchasing_date"))
         if formData["price"] != ""
         else None,
-        ticket_ids=formData.get("ticket_ids", formData.get("ticket_id")),
+        ticket_ids=owned_ticket_ids(
+            original_trip.username, formData.get("ticket_ids", formData.get("ticket_id"))
+        ),
         is_project=start_datetime == 1 or end_datetime == 1,
         path=path,
         visibility=visibility if visibility != "" else None,
