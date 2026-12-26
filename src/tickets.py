@@ -321,6 +321,11 @@ def ticket_trip_share(ticket_id, trip_id):
 def _tickets(username):
     """The user's tickets, newest first, each with the trips it covers and its price in the
     user's currency."""
+    return _tickets_and_trips(username)[0]
+
+
+def _tickets_and_trips(username):
+    """_tickets, and the trips of each ticket in departure order (see _load_tickets)."""
     tickets, by_ticket = _load_tickets(username)
 
     currency = _user_currency()
@@ -352,7 +357,7 @@ def _tickets(username):
         elif ticket["state"] == "valid" and ticket["valid_from"] and ticket["valid_until"]:
             start, end = date.fromisoformat(ticket["valid_from"]), date.fromisoformat(ticket["valid_until"])
             ticket["elapsed"] = round(100 * ((date.today() - start).days + 1) / ((end - start).days + 1))
-    return tickets
+    return tickets, by_ticket
 
 
 def _groups(tickets):
@@ -514,23 +519,17 @@ def owned_ticket_ids(username, raw):
     return [ticket_id for ticket_id in ids if ticket_id in mine]
 
 
-def _app_tickets(username, tickets, groups):
+def _app_tickets(tickets, by_ticket, groups):
     """The tickets page's data for the mobile app: the tickets, their groups, and each trip's
-    tickets, the main one first, with its share of their price in their currency."""
+    tickets, the main one first, with its share of their price in their currency.
+    `by_ticket` holds the trips of each ticket, as _tickets_and_trips gives them."""
     _logos(tickets)
     by_uid = {t["uid"]: t for t in tickets}
-    with pg_session() as pg:
-        trips = pg.execute(
-            "SELECT trip_id, ticket_ids, start_datetime FROM trips"
-            " WHERE user_id = :user_id AND ticket_ids && CAST(:ids AS integer[])"
-            " ORDER BY start_datetime NULLS LAST, trip_id",
-            {"user_id": get_user_id(username), "ids": list(by_uid)},
-        ).fetchall()
-    by_ticket = defaultdict(list)
-    for trip in trips:
-        for ticket_id in trip["ticket_ids"]:
-            by_ticket[ticket_id].append(trip)
-    shares = {uid: _shares(ticket, by_ticket[uid]) for uid, ticket in by_uid.items()}
+    # Each trip once, though it may be on several tickets.
+    trips = list({
+        trip["trip_id"]: trip for uid in by_uid for trip in by_ticket.get(uid, ())
+    }.values())
+    shares = {uid: _shares(ticket, by_ticket.get(uid, [])) for uid, ticket in by_uid.items()}
     fields = (
         "uid", "name", "price", "currency", "user_price", "purchasing_date", "valid_from",
         "valid_until", "valid_on", "uses", "use_minutes", "used", "auto_renew", "active", "state",
@@ -571,10 +570,10 @@ def _app_tickets(username, tickets, groups):
 @login_required
 def ticket_list(username):
     """The tickets page; for the mobile app (fromApp=true), what it shows as JSON."""
-    tickets = _tickets(username)
+    tickets, by_ticket = _tickets_and_trips(username)
     groups = _groups(tickets)
     if request.args.get("fromApp") == "true":
-        return jsonify(_app_tickets(username, tickets, groups))
+        return jsonify(_app_tickets(tickets, by_ticket, groups))
     # Each year with the groups of its own tickets: a pass used over several years is in each,
     # with what it was that year.
     by_year = defaultdict(list)
