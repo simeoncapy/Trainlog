@@ -2020,6 +2020,15 @@ def get_tag_role(pg, tag_id, username):
     return "member" if member else None
 
 
+def get_trip_tag_ids(trip_id):
+    """The ids of the tags a trip has."""
+    with pg_session() as pg:
+        return list(pg.execute(
+            "SELECT tag_id FROM tags_associations WHERE trip_id = :trip_id ORDER BY tag_id",
+            {"trip_id": trip_id},
+        ).scalars())
+
+
 def set_trip_tags(trip_id, tag_ids):
     """Puts exactly these tags on a trip. The caller has checked the trip and the tags."""
     with pg_session() as pg:
@@ -7655,24 +7664,25 @@ def patchTrip(username):
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     try:
-        result = apply_trip_patch(trip_id, payload, copy=copy)
+        return jsonify(apply_trip_patch(trip_id, payload, copy=copy, tag_ids=tag_ids))
     except ValueError as e:
         return jsonify({"error": f"Invalid date: {e}"}), 400
-    if tag_ids is not None:
-        set_trip_tags(result["trip_id"], tag_ids)
-        result["patched"] = sorted([*result["patched"], "tag_ids"])
-    return jsonify(result)
 
 
-def apply_trip_patch(trip_id, payload, copy=False):
+def apply_trip_patch(trip_id, payload, copy=False, tag_ids=None):
     """patchTrip's edit of a trip the caller owns: `payload` in `trips` column terms
     (see patchTrip). Returns {trip_id, patched, ignored}; ValueError for a date that
     doesn't parse. The MCP's update_trip edits trips through it too.
 
+    `tag_ids`, checked by the caller, are the tags the trip is to have (None leaves
+    them). They are written with the trip, or not at all: the trip's own columns and
+    its tags cannot share one transaction, so an edit puts the tags back when the
+    trip could not be written.
+
     With `copy`, the trip is duplicated and the patch written to the copy, which
     starts from what the copy page shows (_as_copy) and otherwise keeps every column
     of the trip. The result then names the copy, with `copied_from` the trip. A copy
-    the patch could not be written to is deleted again."""
+    the patch or its tags could not be written to is deleted again."""
     stored = get_trip_pg(trip_id)
 
     patched = _read_patch_payload(payload)
@@ -7701,9 +7711,21 @@ def apply_trip_patch(trip_id, payload, copy=False):
         for field in ROUTE_MEASUREMENTS:
             formData[field] = _as_form_value(trip[field])
 
+    if tag_ids is not None:
+        patched = {**patched, "tag_ids": tag_ids}
+
     if not copy:
-        new_trip = update_trip_values_from_form_data(trip_id, formData)
-        update_trip(trip_id, new_trip, formData)
+        tags_before = None
+        if tag_ids is not None:
+            tags_before = get_trip_tag_ids(trip_id)
+            set_trip_tags(trip_id, tag_ids)
+        try:
+            new_trip = update_trip_values_from_form_data(trip_id, formData)
+            update_trip(trip_id, new_trip, formData)
+        except Exception:
+            if tags_before is not None:
+                set_trip_tags(trip_id, tags_before)
+            raise
         return {"trip_id": trip_id, "patched": sorted(patched), "ignored": ignored}
 
     # The copy carries the trip's path and 3D track; the form rendered from the trip
@@ -7713,6 +7735,8 @@ def apply_trip_patch(trip_id, payload, copy=False):
     try:
         new_trip = update_trip_values_from_form_data(copy_id, formData)
         update_trip(copy_id, new_trip, formData)
+        if tag_ids is not None:
+            set_trip_tags(copy_id, tag_ids)
     except Exception:
         delete_trip(copy_id, stored["username"])
         raise

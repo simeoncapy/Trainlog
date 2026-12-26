@@ -2,10 +2,11 @@
 
 import json
 import unittest
+from unittest import mock
 from datetime import date, timedelta
 
 from src.pg import pg_session
-from tests.harness import app, befriend, login, make_trip, make_user
+from tests.harness import app, befriend, login, make_trip, make_user, trainlog
 
 
 def make_tag(client, user, name="Winter", **fields):
@@ -237,6 +238,25 @@ class TripPatch(unittest.TestCase):
         tag = make_tag(self.client, self.user)
         copy = self.patch(tag_ids=[tag], copy=True).json["trip_id"]
         self.assertEqual((self.tags(copy), self.tags(self.trip)), ({tag}, set()))
+
+    def test_tags_left_as_they_were_when_the_trip_is_not_saved(self):
+        one, two = make_tag(self.client, self.user, "1"), make_tag(self.client, self.user, "2")
+        self.patch(tag_ids=[one])
+        with mock.patch.object(trainlog, "update_trip", side_effect=RuntimeError("db down")):
+            self.assertEqual(self.patch(tag_ids=[two], notes="x").status_code, 500)
+        self.assertEqual(self.tags(self.trip), {one})
+
+    def test_no_copy_left_when_its_tags_are_not_saved(self):
+        tag = make_tag(self.client, self.user)
+        count = "SELECT COUNT(*) FROM trips WHERE user_id = :u"
+        with app.app_context():
+            user_id = trainlog.get_user_id(self.user)
+            with pg_session() as pg:
+                before = pg.execute(count, {"u": user_id}).scalar()
+        with mock.patch.object(trainlog, "set_trip_tags", side_effect=RuntimeError("db down")):
+            self.assertEqual(self.patch(tag_ids=[tag], copy=True).status_code, 500)
+        with app.app_context(), pg_session() as pg:
+            self.assertEqual(pg.execute(count, {"u": user_id}).scalar(), before)
 
     def test_ticket_order_kept(self):
         first, second = make_ticket(self.client, self.user), make_ticket(self.client, self.user)
