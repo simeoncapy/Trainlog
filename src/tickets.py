@@ -822,14 +822,14 @@ def toggle_ticket_active(username, ticket_id):
     return jsonify(success=True)
 
 
-@tickets_blueprint.route("/u/<username>/attachSelected", methods=["GET", "POST"])
+@tickets_blueprint.route("/u/<username>/attachSelected")
 @login_required
 def attachSelected(username):
     """The tickets given (ticket_ids, or a single ticket_id) added to the trips', or with
     ?replace, in place of them: none detaching them all."""
-    trip_ids = request.values.get("trips")
-    ticket_ids = ticket_id_list(request.values.get("ticket_ids", request.values.get("ticket_id")))
-    replace = "replace" in request.values
+    trip_ids = request.args.get("trips")
+    ticket_ids = ticket_id_list(request.args.get("ticket_ids", request.args.get("ticket_id")))
+    replace = "replace" in request.args
     if not trip_ids or not (ticket_ids or replace):
         abort(400)
     success, error = attach_ticket_to_trips(username, ticket_ids, trip_ids.split(","), replace)

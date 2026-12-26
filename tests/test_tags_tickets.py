@@ -129,7 +129,7 @@ class Tickets(unittest.TestCase):
         self.client = login(self.user)
 
     def attach(self, trips, tickets):
-        response = self.client.post(f"/u/{self.user}/attachSelected", data={
+        response = self.client.get(f"/u/{self.user}/attachSelected", query_string={
             "trips": ",".join(map(str, trips)), "ticket_ids": ",".join(map(str, tickets)),
         })
         self.assertEqual(response.status_code, 200)
