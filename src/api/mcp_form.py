@@ -31,6 +31,7 @@ from src.consts import TripTypes
 from src.currency import get_available_currencies
 from src.paths import geom_geojson_to_coords
 from src.pg import pg_session
+from src.trips.trip import ticket_id_list
 from src.utils import get_default_trip_visibility, getLocalDatetime, getUtcDatetime
 
 
@@ -474,7 +475,7 @@ def check_tag_ids(username, tag_ids):
 def check_ticket_ids(username, ticket_ids):
     if not isinstance(ticket_ids, list) or not all(str(t).isdigit() for t in ticket_ids):
         raise ValueError("ticket_ids must be a list of ticket ids (from list_tickets).")
-    ids = sorted({int(t) for t in ticket_ids})
+    ids = ticket_id_list(ticket_ids)  # In their order: the main ticket comes first.
     if ids:
         with pg_session() as pg:
             mine = {r[0] for r in pg.execute(

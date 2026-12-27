@@ -1485,11 +1485,7 @@ def _update_trip(user, args) -> dict:
     if patch:
         form.site().apply_trip_patch(trip_id, patch)
     if tag_ids is not None:
-        with pg_session() as pg:
-            pg.execute("DELETE FROM tags_associations WHERE trip_id = :tid", {"tid": trip_id})
-            for tag_id in tag_ids:
-                pg.execute("INSERT INTO tags_associations (tag_id, trip_id) VALUES (:t, :tid)"
-                           " ON CONFLICT DO NOTHING", {"t": tag_id, "tid": trip_id})
+        form.site().set_trip_tags(trip_id, tag_ids)
     with pg_session() as pg:
         row = pg.execute("SELECT * FROM trips WHERE trip_id = :tid", {"tid": trip_id}).fetchone()
     return _clean({"ok": True, "trip": _trip_detail(dict(row._mapping), True),
